@@ -1,0 +1,16 @@
+README.md
+learn.md
+local.properties
+build/
+.gradle/
+.kotlin/
+.idea/
+gradle-*.zip
+*.iml
+*.jks
+*.keystore
+keystore.properties
+*.env
+.env
+secrets.xml
+config/personal_terms.txt
