@@ -10,13 +10,21 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $RepoRoot
 
 try {
-    # Build pattern list
+    $PatternsFile = Join-Path $RepoRoot "config\patterns.txt"
+    if (-not (Test-Path $PatternsFile -PathType Leaf)) {
+        Write-Output "missing config/patterns.txt. Create it locally, see README."
+        exit 4
+    }
+    $PersonalTermsFile = Join-Path $RepoRoot "config\personal_terms.txt"
+    if (-not (Test-Path $PersonalTermsFile -PathType Leaf)) {
+        Write-Output "missing config/personal_terms.txt. Create it locally, see README."
+        exit 4
+    }
+
     $Rules = New-Object System.Collections.Generic.List[object]
-    function Add-Rule([string]$Name, [string]$Pattern, [string]$Placeholder, [bool]$CaseSensitive = $false) {
-        $opts = [System.Text.RegularExpressions.RegexOptions]::Compiled
-        if (-not $CaseSensitive) {
-            $opts = $opts -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-        }
+    function Add-Rule([string]$Name, [string]$Pattern, [string]$Placeholder) {
+        $opts = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
         $Rules.Add([PSCustomObject]@{
             Name        = $Name
             Regex       = New-Object System.Text.RegularExpressions.Regex($Pattern, $opts)
@@ -24,30 +32,41 @@ try {
         })
     }
 
-    Add-Rule "GOOGLE_API_KEY"    'AIza[0-9A-Za-z_\-]{35}'                                          '<REDACTED_API_KEY>' $true
-    Add-Rule "ANTHROPIC_API_KEY" 'sk-ant-[A-Za-z0-9_\-]{20,}'                                      '<REDACTED_API_KEY>'
-    Add-Rule "OPENAI_API_KEY"    'sk-[A-Za-z0-9_\-]{20,}'                                          '<REDACTED_API_KEY>'
-    Add-Rule "GITHUB_PAT"        'github_pat_[A-Za-z0-9_]{50,}'                                    '<REDACTED_API_KEY>'
-    Add-Rule "GITHUB_TOKEN"      'gh[pousr]_[A-Za-z0-9]{36,}'                                      '<REDACTED_API_KEY>'
-    Add-Rule "PRIVATE_KEY"       '-----BEGIN [A-Z ]*PRIVATE KEY-----'                              '<REDACTED_API_KEY>' $true
-    Add-Rule "SECRET_ASSIGN"     '(api[_-]?key|secret|token|password|passwd)\s*[=:]\s*["'']?(?!<REDACTED_)[^\s"'',;)]{8,}' '<REDACTED_API_KEY>'
-    Add-Rule "PHONE_IN"          '(?<!\d)(\+91[\s-]?)?[6-9]\d{9}(?!\d)'                            '<REDACTED_PHONE>'
-    Add-Rule "PHONE_INTL"        '(?<!\w)\+\d{1,3}[\s-]?\d{6,12}(?!\d)'                            '<REDACTED_PHONE>'
-    Add-Rule "EMAIL"             '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'                  '<REDACTED_EMAIL>'
-    Add-Rule "LOCAL_PATH_WIN"    '[A-Za-z]:[\\/]Users[\\/][^\\/\s"'']+'                              '<REDACTED_PATH>'
-    Add-Rule "LOCAL_PATH_UNIX"   '/home/[^/\s"'']+'                                                '<REDACTED_PATH>'
-
-    $PersonalTermsFile = Join-Path $RepoRoot "config\personal_terms.txt"
-    if (Test-Path $PersonalTermsFile) {
-        $terms = Get-Content $PersonalTermsFile | ForEach-Object { $_.Trim() } |
-            Where-Object { $_ -ne "" -and -not $_.StartsWith("#") }
-        foreach ($term in $terms) {
-            $esc = [System.Text.RegularExpressions.Regex]::Escape($term)
-            Add-Rule "PERSONAL_TERM" "\b$esc\b" '<REDACTED_NAME>'
+    foreach ($rawLine in (Get-Content $PatternsFile)) {
+        $trimmed = $rawLine.Trim()
+        if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
+        $bar = $trimmed.IndexOf("|")
+        if ($bar -le 0 -or $bar -ge ($trimmed.Length - 1)) {
+            Write-Output "invalid line in config/patterns.txt (expected TAG|regex)"
+            exit 4
         }
+        $tag = $trimmed.Substring(0, $bar).Trim().ToUpperInvariant()
+        $pat = $trimmed.Substring($bar + 1)
+        $ph = switch ($tag) {
+            "KEY"      { "<REDACTED_API_KEY>" }
+            "PRIVKEY"  { "<REDACTED_PRIVATE_KEY>" }
+            "TOKEN"    { "<REDACTED_TOKEN>" }
+            "PASSWORD" { "<REDACTED_PASSWORD>" }
+            "PHONE"    { "<REDACTED_PHONE>" }
+            "EMAIL"    { "<REDACTED_EMAIL>" }
+            "PATH"     { "<REDACTED_PATH>" }
+            default    { "<REDACTED>" }
+        }
+        Add-Rule $tag $pat $ph
     }
 
-    $ExcludedPaths = @("scripts/push_safe.ps1", "config/personal_terms.txt")
+    if ($Rules.Count -eq 0) {
+        Write-Output "config/patterns.txt contains no active patterns. Refusing to continue."
+        exit 4
+    }
+
+    $terms = Get-Content $PersonalTermsFile | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne "" -and -not $_.StartsWith("#") }
+    foreach ($term in $terms) {
+        $esc = [System.Text.RegularExpressions.Regex]::Escape($term)
+        Add-Rule "NAME" "\b$esc\b" "<REDACTED_NAME>"
+    }
+
     $BinaryExts = @(
         ".jar", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
         ".apk", ".aab", ".dex", ".so", ".zip", ".keystore", ".jks",
@@ -70,17 +89,29 @@ try {
         }
     }
 
-    # a) SCOPE
+    # a) SCOPE (no self-exclusion; every skipped file logs a WARNING)
     $rawFiles = @(git ls-files --cached --others --exclude-standard)
     $ScopedFiles = New-Object System.Collections.Generic.List[string]
     foreach ($f in $rawFiles) {
         if (-not $f) { continue }
         $rel = ($f -replace '\\', '/').Trim()
-        if ($ExcludedPaths -contains $rel) { continue }
-        if ($rel -match '(^|/)(build|\.gradle)/') { continue }
+        if ($rel -match '(^|/)build/') {
+            Write-Output "WARNING: skipping $rel (under build/)"
+            continue
+        }
+        if ($rel -match '(^|/)\.gradle/') {
+            Write-Output "WARNING: skipping $rel (under .gradle/)"
+            continue
+        }
         $full = Join-Path $RepoRoot ($rel -replace '/', '\')
-        if (-not (Test-Path $full -PathType Leaf)) { continue }
-        if (Test-BinaryFile $full) { continue }
+        if (-not (Test-Path $full -PathType Leaf)) {
+            Write-Output "WARNING: skipping $rel (missing or non-regular file)"
+            continue
+        }
+        if (Test-BinaryFile $full) {
+            Write-Output "WARNING: skipping $rel (binary file)"
+            continue
+        }
         $ScopedFiles.Add($rel)
     }
 
@@ -99,7 +130,6 @@ try {
                 $curFile = ($Matches[1] -replace '\\', '/').Trim()
                 continue
             }
-            if ($ExcludedPaths -contains $curFile) { continue }
             if ($line.StartsWith("+++") -or $line.StartsWith("---") -or $line.StartsWith("@@")) { continue }
             if ($line.StartsWith("+") -or $line.StartsWith(" ")) {
                 $content = $line.Substring(1)
@@ -161,7 +191,7 @@ try {
     }
 
     if ($DryRun) {
-        Write-Output "Dry run complete: files_scanned=$($ScopedFiles.Count) would_redact=$redactionCount"
+        Write-Output "Dry run complete: files_scanned=$($ScopedFiles.Count) script_scanned=$($ScopedFiles -contains 'scripts/push_safe.ps1') would_redact=$redactionCount"
         exit 0
     }
 
@@ -194,7 +224,6 @@ try {
             $stagedFile = ($Matches[1] -replace '\\', '/').Trim()
             continue
         }
-        if ($ExcludedPaths -contains $stagedFile) { continue }
         if ($dLine.StartsWith("+") -and -not $dLine.StartsWith("+++")) {
             $added = $dLine.Substring(1)
             foreach ($rule in $Rules) {

@@ -13,4 +13,5 @@ keystore.properties
 *.env
 .env
 secrets.xml
+config/patterns.txt
 config/personal_terms.txt

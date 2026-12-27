@@ -971,11 +971,20 @@ class AgentService : AccessibilityService() {
         }
     }
 
-    suspend fun openPanel(value: String, onLog: (String) -> Unit = {}): Boolean {
+    data class PanelResult(val ok: Boolean, val verifiedState: Boolean?)
+
+    suspend fun home(onLog: (String) -> Unit = {}): Boolean {
+        val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+        delay(800)
+        onLog(if (ok) "home: ok" else "home: failed")
+        return ok
+    }
+
+    suspend fun openPanel(value: String, onLog: (String) -> Unit = {}): PanelResult {
         lastQuickTileStatus = ""
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             onLog("panel: not supported on this device")
-            return false
+            return PanelResult(false, null)
         }
         var clean = value.trim()
         var wantOn: Boolean? = null
@@ -992,14 +1001,14 @@ class AgentService : AccessibilityService() {
             "internet" -> "internet" to Settings.Panel.ACTION_INTERNET_CONNECTIVITY
             else -> {
                 onLog("panel: unknown panel '$clean'")
-                return false
+                return PanelResult(false, null)
             }
         }
         try {
             startActivity(Intent(actionStr).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: ActivityNotFoundException) {
             onLog("panel: not supported on this device")
-            return false
+            return PanelResult(false, null)
         }
         onLog("panel: opened $panelName")
         try {
@@ -1056,7 +1065,7 @@ class AgentService : AccessibilityService() {
                         .takeIf { it.isNotBlank() }
                 }.distinct().take(15).joinToString(", ")
                 onLog("panel: no switch [seen: $seen]")
-                return false
+                return PanelResult(false, null)
             }
 
             fun clickContaining(node: AccessibilityNodeInfo): Boolean {
@@ -1083,30 +1092,36 @@ class AgentService : AccessibilityService() {
             if (wantOn != null && curChecked == wantOn) {
                 onLog("panel: Wi-Fi already $wantWord")
                 lastQuickTileStatus = "already $wantWord"
-            } else {
-                val clicked = (targetSwitch.isClickable &&
-                    targetSwitch.performAction(AccessibilityNodeInfo.ACTION_CLICK)) ||
-                    clickContaining(targetSwitch) ||
-                    targetSwitch.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (!clicked) {
-                    onLog("panel: switch not clickable")
-                    return false
-                }
-                onLog("panel: Wi-Fi set $wantWord")
-                lastQuickTileStatus = "set $wantWord"
+                return PanelResult(true, curChecked)
             }
 
+            val clicked = (targetSwitch.isClickable &&
+                targetSwitch.performAction(AccessibilityNodeInfo.ACTION_CLICK)) ||
+                clickContaining(targetSwitch) ||
+                targetSwitch.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!clicked) {
+                onLog("panel: switch not clickable")
+                return PanelResult(false, null)
+            }
+            onLog("panel: Wi-Fi set $wantWord")
+            lastQuickTileStatus = "set $wantWord"
+
             delay(800)
-            val afterSw = collectTree()?.let { findWifiSwitch(it.first, it.second) }
-            val afterChecked = afterSw?.let {
-                if (it.isCheckable) it.isChecked else (switchStateOf(it) ?: it.isChecked)
+            var afterChecked = collectTree()?.let { findWifiSwitch(it.first, it.second) }?.let {
+                if (it.isCheckable) it.isChecked else switchStateOf(it)
+            }
+            if (wantOn != null && afterChecked != null && afterChecked != wantOn) {
+                delay(400)
+                afterChecked = collectTree()?.let { findWifiSwitch(it.first, it.second) }?.let {
+                    if (it.isCheckable) it.isChecked else switchStateOf(it)
+                }
             }
             if (afterChecked != null) {
                 val finalWord = if (afterChecked) "on" else "off"
                 onLog("panel: Wi-Fi state $finalWord")
                 lastQuickTileStatus = "state: $finalWord"
             }
-            return true
+            return PanelResult(true, afterChecked)
         } finally {
             withContext(NonCancellable) {
                 performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1121,7 +1136,7 @@ class AgentService : AccessibilityService() {
             "TIME_INPUT_MODE" -> tapTimeInputMode(onLog)
             else -> if (value.startsWith("=")) tapText(value.drop(1), onLog, exact = true) else tapText(value, onLog)
         }
-        "panel" -> openPanel(value, onLog)
+        "panel" -> openPanel(value, onLog).ok
         "quick_tile" -> quickTile(value, onLog)
         "tap_xy" -> {
             val parts = value.split(',')
@@ -1137,6 +1152,7 @@ class AgentService : AccessibilityService() {
         "open" -> openApp(value, onLog)
         "scroll" -> scroll(value, onLog)
         "back" -> back()
+        "home" -> home(onLog)
         "wait" -> { delay(1000); true }
         else -> false
     }

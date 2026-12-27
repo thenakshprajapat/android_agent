@@ -8,7 +8,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 
 private const val SCHEMA =
-    """{"action":"tap|panel|quick_tile|type|open|scroll|back|wait|ask_user|done","value":"","reason":""}"""
+    """{"action":"tap|panel|quick_tile|type|open|scroll|back|home|wait|ask_user|done","value":"","reason":""}"""
 
 class AgentLoop(private val providerFor: (String) -> LlmProvider) {
 
@@ -57,6 +57,20 @@ class AgentLoop(private val providerFor: (String) -> LlmProvider) {
             val e = normLabel(entry)
             e.isNotEmpty() && (e == t || e.contains(t))
         }
+    }
+
+    private fun postPanelCompletion(goal: String): Pair<Boolean, Boolean> {
+        val clauses = goal.split(". ")
+            .map { normLabel(it.replace("\"", "").replace("'", "")) }
+            .filter { it.isNotEmpty() }
+        val wifiIdx = clauses.indexOfLast { it.contains("wi-fi") || it.replace("-", "").contains("wifi") }
+        if (wifiIdx < 0) return false to false
+        val remaining = clauses.drop(wifiIdx + 1)
+        fun isDone(c: String) = c == "done" || c == "say done"
+        fun isHome(c: String) = c == "home" ||
+            (c.contains("home") && Regex("""\b(go|come|back|return)\b""").containsMatchIn(c))
+        if (!remaining.all { isDone(it) || isHome(it) }) return false to false
+        return true to remaining.any { isHome(it) }
     }
 
     suspend fun run(
@@ -157,12 +171,34 @@ class AgentLoop(private val providerFor: (String) -> LlmProvider) {
                         var ok = false
                         if (!useVision) {
                             if (a.action == "scroll") preScrollHash = hash
-                            ok = svc.execute(a.action, a.value, onLog)
-                            if (!ok && (a.action == "panel" || a.action == "quick_tile")) {
-                                onLog("Stopped: ${a.action} failed. Not retrying.")
-                                return false
+                            if (a.action == "panel") {
+                                val reqState = when (a.value.substringAfterLast('=', "").trim().lowercase()) {
+                                    "on" -> true
+                                    "off" -> false
+                                    else -> null
+                                }
+                                val pr = svc.openPanel(a.value, onLog)
+                                ok = pr.ok
+                                if (!ok) {
+                                    onLog("Stopped: panel failed. Not retrying.")
+                                    return false
+                                }
+                                if (reqState != null && pr.verifiedState == reqState) {
+                                    val (canFinish, needsHome) = postPanelCompletion(goal)
+                                    if (canFinish) {
+                                        if (needsHome) svc.home(onLog)
+                                        onLog("Done.")
+                                        return true
+                                    }
+                                }
+                            } else {
+                                ok = svc.execute(a.action, a.value, onLog)
+                                if (!ok && a.action == "quick_tile") {
+                                    onLog("Stopped: quick_tile failed. Not retrying.")
+                                    return false
+                                }
+                                if (!ok && a.action == "tap") useVision = true
                             }
-                            if (!ok && a.action == "tap") useVision = true
                         }
                         if (useVision) {
                             if (visionCalls >= MAX_VISION_CALLS) {
@@ -327,7 +363,7 @@ Rules:
 - Scroll only inside a list that is visibly longer than the screen. Never scroll the home screen.
 - Prefer labels from visible tappable labels; if the setting you need is on this screen (e.g. 'Use Wi-Fi') even if missing from visible tappable labels, still output tap with its name so visual fallback can tap it. Reply with JSON only.
 - If a dialog or text field appears that the goal doesn't need, tap Cancel or Back. Never type unless the goal asks for text.
-Actions: tap value=text; panel value=wifi=on|off; quick_tile value=<label>=on|off; type value=text; open value=package name or app name (e.g. Clock); scroll value=up|down; ask_user for sensitive or irreversible steps (reason = question).
+Actions: tap value=text; panel value=wifi=on|off; quick_tile value=<label>=on|off; type value=text; open value=package name or app name (e.g. Clock); scroll value=up|down; back value=""; home value=""; ask_user for sensitive or irreversible steps (reason = question).
 Schema: $SCHEMA
 """.trimIndent()
 }
